@@ -5,13 +5,14 @@
 #include <time.h>
 #include <portaudio.h>
 #include <string.h>
+#include <ctype.h>
 
-// --- Definições e Constantes ---
+// --- DefiniÃ§Ãµes e Constantes ---
 #define WINDOW_WIDTH 1000
 #define WINDOW_HEIGHT 600
 #define NUM_BARS 64
 #define MAX_BAR_HEIGHT 0.9f
-#define MIN_BAR_HEIGHT 0.05f
+#define MIN_BAR_HEIGHT 0.01f // Reduzido para um visual mais limpo
 #define ANIMATION_SPEED 0.05f
 #define SAMPLE_RATE 44100
 #define FRAMES_PER_BUFFER 512
@@ -19,100 +20,139 @@
 // --- Enums ---
 typedef enum {
     MODE_BARS,
-    MODE_LINE
+    MODE_LINE,
+    MODE_WAVEFORM // Novo modo
 } VisualizationMode;
 
-// --- Variáveis Globais ---
+// --- VariÃ¡veis Globais ---
 float bar_heights[NUM_BARS];
 float amplitude_spectrum[NUM_BARS];
 float frequency_bands[NUM_BARS];
 float color_time = 0.0f;
 int is_playing = 1;
-PaStream *stream;
+PaStream *stream = NULL;
 VisualizationMode viz_mode = MODE_BARS;
-float sensitivity = 8.0f; // Sensibilidade padrão
+float sensitivity = 8.0f; // Sensibilidade padrÃ£o (ajustÃ¡vel atÃ© 100)
 
-// Buffers para FFT simplificada
-float audio_buffer[FRAMES_PER_BUFFER * 2];
+// Buffers para FFT simplificada / Ã¡udio
+// armazenamos FRAMES_PER_BUFFER amostras mono resultantes (mÃ©dia L/R quando capturamos estÃ©reo)
+float audio_buffer[FRAMES_PER_BUFFER];
 int buffer_index = 0;
+int inputChannels = 1; // detectado no init_audio_stream
 
-// --- Função auxiliar: mapeia frequência para cor ---
+// --- ProtÃ³tipos ---
+void print_menu_status();
+void init_audio_stream();
+void analyze_frequencies();
+
+// --- FunÃ§Ã£o auxiliar: mapeia frequÃªncia para cor (verde->amarelo->laranja->vermelho) ---
 void get_frequency_color(float intensity, float *r, float *g, float *b) {
-    if (intensity < 0.25f) {
-        float t = intensity / 0.25f;
+    if (intensity < 0.0f) intensity = 0.0f;
+    if (intensity > 1.0f) intensity = 1.0f;
+
+    if (intensity <= 0.33f) {
+        float t = (intensity) / 0.33f;
         *r = t;
         *g = 1.0f;
         *b = 0.0f;
-    } else if (intensity < 0.5f) {
-        float t = (intensity - 0.25f) / 0.25f;
+    } else if (intensity <= 0.66f) {
+        float t = (intensity - 0.33f) / 0.33f;
         *r = 1.0f;
-        *g = 1.0f - (t * 0.5f);
-        *b = 0.0f;
-    } else if (intensity < 0.75f) {
-        float t = (intensity - 0.5f) / 0.25f;
-        *r = 1.0f;
-        *g = 0.5f - (t * 0.5f);
+        *g = 1.0f - t * 0.5f; // 1 -> 0.5
         *b = 0.0f;
     } else {
+        float t = (intensity - 0.66f) / 0.34f;
         *r = 1.0f;
-        *g = 0.0f;
+        *g = 0.5f - t * 0.5f; // 0.5 -> 0.0
+        if (*g < 0.0f) *g = 0.0f;
         *b = 0.0f;
     }
+
+    float saturation = 0.8f + intensity * 0.2f;
+    *r *= saturation;
+    *g *= saturation;
+    *b *= saturation;
+
+    float min_brightness = 0.12f;
+    *r = *r * (1.0f - min_brightness) + min_brightness;
+    *g = *g * (1.0f - min_brightness) + min_brightness;
+    *b = *b * (1.0f - min_brightness) + min_brightness;
 }
 
-// --- Calcula frequência central de cada banda ---
+// --- Calcula frequÃªncia central de cada banda (mantido) ---
 float get_band_frequency(int band_index) {
-    // Distribuição logarítmica de frequências (20Hz a 20kHz)
     float min_freq = 20.0f;
     float max_freq = 20000.0f;
     float log_min = log10(min_freq);
     float log_max = log10(max_freq);
-    
+
     float t = (float)band_index / (float)(NUM_BARS - 1);
     float log_freq = log_min + t * (log_max - log_min);
-    
+
     return pow(10.0f, log_freq);
 }
 
-// --- Análise de frequência simplificada ---
+// --- AnÃ¡lise de frequÃªncia simplificada (mantido) ---
 void analyze_frequencies() {
     int i, j;
     float sum;
     int samples_per_band;
-    
+
     samples_per_band = FRAMES_PER_BUFFER / NUM_BARS;
-    
+    if (samples_per_band < 1) samples_per_band = 1;
+
     for (i = 0; i < NUM_BARS; i++) {
         sum = 0.0f;
-        
+
         for (j = 0; j < samples_per_band; j++) {
             int idx = i * samples_per_band + j;
             if (idx < FRAMES_PER_BUFFER) {
                 float sample = audio_buffer[idx];
                 float weight = 1.0f + (float)i / NUM_BARS;
-                sum += fabs(sample) * weight;
+                sum += fabsf(sample) * weight;
             }
         }
-        
-        frequency_bands[i] = sum / samples_per_band;
+
+        frequency_bands[i] = sum / (float)samples_per_band;
     }
 }
 
-// --- Função de callback do PortAudio ---
+// --- FunÃ§Ã£o de callback do PortAudio (trata mono/estÃ©reo: mÃ©dia L+R quando inputChannels==2) ---
 static int audioCallback(const void *inputBuffer, void *outputBuffer,
                          unsigned long framesPerBuffer,
                          const PaStreamCallbackTimeInfo *timeInfo,
                          PaStreamCallbackFlags statusFlags,
                          void *userData)
 {
+    (void) outputBuffer;
+    (void) timeInfo;
+    (void) statusFlags;
+    (void) userData;
+
     const float *in = (const float *)inputBuffer;
     unsigned long i;
 
-    if (in == NULL)
+    if (in == NULL) {
+        // no input ; keep silence
+        for (i = 0; i < FRAMES_PER_BUFFER; i++) audio_buffer[i] = 0.0f;
         return paContinue;
+    }
 
-    for (i = 0; i < framesPerBuffer && i < FRAMES_PER_BUFFER; i++) {
-        audio_buffer[i] = in[i];
+    if (inputChannels >= 2) {
+        // buffer interleaved: L R L R ...
+        for (i = 0; i < framesPerBuffer && i < FRAMES_PER_BUFFER; i++) {
+            audio_buffer[i] = (in[i * 2] + in[i * 2 + 1]) * 0.5f;
+        }
+    } else {
+        // mono input
+        for (i = 0; i < framesPerBuffer && i < FRAMES_PER_BUFFER; i++) {
+            audio_buffer[i] = in[i];
+        }
+    }
+
+    // Zero-fill rest if any
+    for ( ; i < FRAMES_PER_BUFFER; i++) {
+        audio_buffer[i] = 0.0f;
     }
 
     analyze_frequencies();
@@ -124,24 +164,28 @@ static int audioCallback(const void *inputBuffer, void *outputBuffer,
     return paContinue;
 }
 
-// --- Atualiza alturas das barras ---
+// --- Atualiza alturas das barras (mantido) ---
 void update_bar_heights() {
     int i;
     float target;
 
     for (i = 0; i < NUM_BARS; i++) {
         target = amplitude_spectrum[i] * sensitivity;
-        
+
         if (target > MAX_BAR_HEIGHT)
             target = MAX_BAR_HEIGHT;
         if (target < MIN_BAR_HEIGHT)
             target = MIN_BAR_HEIGHT;
 
-        bar_heights[i] += (target - bar_heights[i]) * 0.25f;
+        if (target > bar_heights[i]) {
+            bar_heights[i] += (target - bar_heights[i]) * 0.4f;
+        } else {
+            bar_heights[i] += (target - bar_heights[i]) * 0.15f;
+        }
     }
 }
 
-// --- Desenha texto (frequência em Hz) ---
+// --- Desenha texto (frequÃªncia em Hz) (mantido) ---
 void draw_text(float x, float y, const char *text) {
     glRasterPos2f(x, y);
     while (*text) {
@@ -150,7 +194,7 @@ void draw_text(float x, float y, const char *text) {
     }
 }
 
-// --- Desenho em modo BARRAS ---
+// --- Desenho em modo BARRAS (Aprimorado com gradiente e simetria) ---
 void draw_bars() {
     int i;
     float bar_width = 2.0f / NUM_BARS;
@@ -159,39 +203,51 @@ void draw_bars() {
     float r, g, b;
     char freq_text[32];
 
+    glLineWidth(1.0f);
+
     for (i = 0; i < NUM_BARS; i++) {
         height = bar_heights[i];
         x_pos = x_start + i * bar_width;
 
         float intensity = height / MAX_BAR_HEIGHT;
+        if (intensity < 0.0f) intensity = 0.0f;
+        if (intensity > 1.0f) intensity = 1.0f;
         get_frequency_color(intensity, &r, &g, &b);
 
-        glColor3f(r, g, b);
-
         glBegin(GL_QUADS);
-        glVertex2f(x_pos, -height / 2.0f);
-        glVertex2f(x_pos + bar_width * 0.85f, -height / 2.0f);
-        glVertex2f(x_pos + bar_width * 0.85f, height / 2.0f);
-        glVertex2f(x_pos, height / 2.0f);
+            glColor4f(r * 0.45f, g * 0.45f, b * 0.45f, 1.0f);
+            glVertex2f(x_pos, -height / 2.0f);
+            glVertex2f(x_pos + bar_width * 0.85f, -height / 2.0f);
+
+            glColor4f(r, g, b, 1.0f);
+            glVertex2f(x_pos + bar_width * 0.85f, height / 2.0f);
+            glVertex2f(x_pos, height / 2.0f);
         glEnd();
 
-        // Desenha frequência abaixo da barra
-        if (i % 8 == 0) { // Mostra a cada 8 barras para não poluir
+        glColor3f(0.0f, 0.0f, 0.0f);
+        glBegin(GL_LINE_LOOP);
+            glVertex2f(x_pos, -height / 2.0f);
+            glVertex2f(x_pos + bar_width * 0.85f, -height / 2.0f);
+            glVertex2f(x_pos + bar_width * 0.85f, height / 2.0f);
+            glVertex2f(x_pos, height / 2.0f);
+        glEnd();
+
+        if (i % 8 == 0) {
             glColor3f(0.9f, 0.9f, 0.9f);
             float freq = get_band_frequency(i);
-            
+
             if (freq < 1000.0f) {
                 sprintf(freq_text, "%.0f", freq);
             } else {
                 sprintf(freq_text, "%.1fk", freq / 1000.0f);
             }
-            
+
             draw_text(x_pos + bar_width * 0.1f, -0.75f, freq_text);
         }
     }
 }
 
-// --- Desenho em modo LINHA (linha única) ---
+// --- Desenho em modo LINHA (Aprimorado com preenchimento e suavizaÃ§Ã£o) ---
 void draw_line() {
     int i;
     float bar_width = 2.0f / NUM_BARS;
@@ -199,72 +255,103 @@ void draw_line() {
     float height, x_pos;
     float r, g, b;
 
-    glLineWidth(4.0f);
-    
-    // Linha de base
-    glColor3f(0.3f, 0.3f, 0.3f);
-    glBegin(GL_LINES);
-    glVertex2f(-1.0f, 0.0f);
-    glVertex2f(1.0f, 0.0f);
-    glEnd();
-    
-    // Linha principal
-    glBegin(GL_LINE_STRIP);
-    for (i = 0; i < NUM_BARS; i++) {
-        height = bar_heights[i];
-        x_pos = x_start + i * bar_width + bar_width / 2.0f;
-
-        float intensity = height / MAX_BAR_HEIGHT;
-        get_frequency_color(intensity, &r, &g, &b);
-        glColor3f(r, g, b);
-
-        glVertex2f(x_pos, height);
-    }
-    glEnd();
-    
-    // Preenchimento abaixo da linha
     glBegin(GL_TRIANGLE_STRIP);
     for (i = 0; i < NUM_BARS; i++) {
         height = bar_heights[i];
         x_pos = x_start + i * bar_width + bar_width / 2.0f;
 
         float intensity = height / MAX_BAR_HEIGHT;
+        if (intensity < 0.0f) intensity = 0.0f;
+        if (intensity > 1.0f) intensity = 1.0f;
         get_frequency_color(intensity, &r, &g, &b);
-        
-        glColor4f(r, g, b, 0.3f);
+
+        glColor4f(r, g, b, 0.0f);
         glVertex2f(x_pos, 0.0f);
-        glColor4f(r, g, b, 0.6f);
+
+        glColor4f(r, g, b, 0.4f);
         glVertex2f(x_pos, height);
     }
     glEnd();
+
+    glLineWidth(3.0f);
+    glBegin(GL_LINE_STRIP);
+    for (i = 0; i < NUM_BARS; i++) {
+        height = bar_heights[i];
+        x_pos = x_start + i * bar_width + bar_width / 2.0f;
+
+        float intensity = height / MAX_BAR_HEIGHT;
+        if (intensity < 0.0f) intensity = 0.0f;
+        if (intensity > 1.0f) intensity = 1.0f;
+        get_frequency_color(intensity, &r, &g, &b);
+        glColor3f(r, g, b);
+
+        glVertex2f(x_pos, height);
+    }
+    glEnd();
+
+    glLineWidth(1.0f);
+    glColor3f(0.3f, 0.3f, 0.3f);
+    glBegin(GL_LINES);
+    glVertex2f(-1.0f, 0.0f);
+    glVertex2f(1.0f, 0.0f);
+    glEnd();
 }
 
-// --- Desenha interface ---
+// --- Desenho em modo WAVEFORM (Novo modo) ---
+void draw_waveform() {
+    int i;
+    float x_pos;
+    float r, g, b;
+
+    float pulse = (sinf(color_time * 0.5f) + 1.0f) / 2.0f;
+    r = 0.2f + pulse * 0.1f;
+    g = 0.5f + pulse * 0.2f;
+    b = 0.8f + pulse * 0.1f;
+    glColor3f(r, g, b);
+
+    glLineWidth(2.0f);
+    glBegin(GL_LINE_STRIP);
+
+    for (i = 0; i < FRAMES_PER_BUFFER; i++) {
+        x_pos = (float)i / (FRAMES_PER_BUFFER - 1) * 2.0f - 1.0f;
+        float y_pos = audio_buffer[i] * 0.8f;
+        glVertex2f(x_pos, y_pos);
+    }
+
+    glEnd();
+}
+
+// --- Desenha interface (Aprimorado) ---
 void draw_ui() {
     char mode_text[64];
-    char status_text[64];
     char sensitivity_text[64];
-    
+
     glColor3f(1.0f, 1.0f, 0.0f);
-    sprintf(mode_text, "Modo: %s", viz_mode == MODE_BARS ? "BARRAS" : "LINHA");
+
+    switch (viz_mode) {
+        case MODE_BARS:
+            sprintf(mode_text, "Modo: ESPECTRO (Barras)");
+            break;
+        case MODE_LINE:
+            sprintf(mode_text, "Modo: ESPECTRO (Linha)");
+            break;
+        case MODE_WAVEFORM:
+            sprintf(mode_text, "Modo: ONDA (Waveform)");
+            break;
+    }
     draw_text(-0.98f, 0.92f, mode_text);
-    
-    glColor3f(0.0f, 1.0f, 0.0f);
-    sprintf(status_text, "Status: %s", is_playing ? "ATIVO" : "PAUSADO");
-    draw_text(-0.98f, 0.85f, status_text);
-    
+
     glColor3f(0.0f, 0.8f, 1.0f);
     sprintf(sensitivity_text, "Sensibilidade: %.1f", sensitivity);
-    draw_text(-0.98f, 0.78f, sensitivity_text);
-    
-    // Legenda Hz no modo barras
+    draw_text(-0.98f, 0.85f, sensitivity_text);
+
     if (viz_mode == MODE_BARS) {
         glColor3f(0.6f, 0.6f, 0.6f);
         draw_text(0.7f, -0.75f, "Hz");
     }
 }
 
-// --- Desenho principal ---
+// --- Desenho principal (mantido, mas com novo modo) ---
 void display() {
     glClear(GL_COLOR_BUFFER_BIT);
     glLoadIdentity();
@@ -273,13 +360,15 @@ void display() {
         draw_bars();
     } else if (viz_mode == MODE_LINE) {
         draw_line();
+    } else if (viz_mode == MODE_WAVEFORM) {
+        draw_waveform();
     }
 
     draw_ui();
     glutSwapBuffers();
 }
 
-// --- Timer ---
+// --- Timer (mantido) ---
 void timer(int value) {
     if (is_playing) {
         color_time += ANIMATION_SPEED;
@@ -289,7 +378,7 @@ void timer(int value) {
     glutTimerFunc(16, timer, 0);
 }
 
-// --- Inicialização ---
+// --- InicializaÃ§Ã£o (Fundo mais escuro e suave) ---
 void init() {
     int i;
 
@@ -299,7 +388,7 @@ void init() {
         frequency_bands[i] = 0.0f;
     }
 
-    for (i = 0; i < FRAMES_PER_BUFFER * 2; i++) {
+    for (i = 0; i < FRAMES_PER_BUFFER; i++) {
         audio_buffer[i] = 0.0f;
     }
 
@@ -308,84 +397,138 @@ void init() {
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
 
-    glClearColor(0.05f, 0.05f, 0.1f, 1.0f);
+    glClearColor(0.02f, 0.02f, 0.05f, 1.0f);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_LINE_SMOOTH);
     glHint(GL_LINE_SMOOTH_HINT, GL_NICEST);
-    
-    srand(time(NULL));
+
+    srand((unsigned int)time(NULL));
 }
 
-// --- Inicializa stream de áudio ---
+// --- Inicializa stream de Ã¡udio (FALBACK para microfone padrÃ£o) ---
 void init_audio_stream() {
     PaStreamParameters inputParameters;
     PaDeviceIndex deviceIndex;
     PaError err;
-    
+
     deviceIndex = Pa_GetDefaultInputDevice();
-    
     if (deviceIndex == paNoDevice) {
         printf("ERRO: Nenhum dispositivo de entrada encontrado!\n");
         return;
     }
 
-    printf("Usando microfone: %s\n", Pa_GetDeviceInfo(deviceIndex)->name);
+    const PaDeviceInfo *di = Pa_GetDeviceInfo(deviceIndex);
+    if (!di) {
+        printf("ERRO: NÃ£o foi possÃ­vel obter informaÃ§Ãµes do dispositivo!\n");
+        return;
+    }
+
+    // Detectar canais de entrada disponÃ­veis (use atÃ© 2 para mÃ©dia L/R)
+    if (di->maxInputChannels >= 2) {
+        inputChannels = 2;
+    } else {
+        inputChannels = 1;
+    }
+
+    printf("Usando dispositivo de entrada: %s (canais: %d)\n", di->name, inputChannels);
 
     memset(&inputParameters, 0, sizeof(inputParameters));
     inputParameters.device = deviceIndex;
-    inputParameters.channelCount = 1;
+    inputParameters.channelCount = inputChannels;
     inputParameters.sampleFormat = paFloat32;
-    inputParameters.suggestedLatency = Pa_GetDeviceInfo(deviceIndex)->defaultLowInputLatency;
+    inputParameters.suggestedLatency = di->defaultLowInputLatency;
     inputParameters.hostApiSpecificStreamInfo = NULL;
 
     err = Pa_OpenStream(&stream, &inputParameters, NULL, SAMPLE_RATE,
                         FRAMES_PER_BUFFER, paClipOff, audioCallback, NULL);
-    
+
     if (err != paNoError) {
         printf("ERRO ao abrir stream: %s\n", Pa_GetErrorText(err));
+        stream = NULL;
         return;
     }
-    
-    Pa_StartStream(stream);
+
+    err = Pa_StartStream(stream);
+    if (err != paNoError) {
+        printf("ERRO ao iniciar stream: %s\n", Pa_GetErrorText(err));
+        Pa_CloseStream(stream);
+        stream = NULL;
+        return;
+    }
+
+    printf("Stream de Ã¡udio iniciado com sucesso.\n");
 }
 
-// --- Mouse ---
+// --- Imprime o menu melhorado e limpa a tela antes de exibir ---
+void print_menu_status() {
+    const char *mode_str;
+
+#ifdef _WIN32
+    system("cls");
+#else
+    system("clear");
+#endif
+
+    switch (viz_mode) {
+        case MODE_BARS: mode_str = "ESPECTRO (Barras)"; break;
+        case MODE_LINE: mode_str = "ESPECTRO (Linha)"; break;
+        case MODE_WAVEFORM: mode_str = "ONDA (Waveform)"; break;
+        default: mode_str = "DESCONHECIDO"; break;
+    }
+
+    printf("\n================= VISUALIZADOR DE ÃUDIO =================\n");
+    printf("Clique Esquerdo .................. Alternar modo\n");
+    printf("Seta Para Cima ................... Aumentar sensibilidade\n");
+    printf("Seta Para Baixo .................. Diminuir sensibilidade\n");
+    printf("EspaÃ§o ........................... Pausar / Retomar\n");
+    printf("R ................................ Reiniciar\n");
+    printf("ESC .............................. Sair\n");
+    printf("----------------------------------------------------------\n");
+    printf("Modo atual       : %s\n", mode_str);
+    printf("Sensibilidade    : %.1f\n", sensitivity);
+    printf("==========================================================\n\n");
+}
+
+// --- Mouse (Aprimorado para alternar entre 3 modos) ---
 void mouse(int button, int state, int x, int y) {
+    (void)x; (void)y;
     if (button == GLUT_LEFT_BUTTON && state == GLUT_DOWN) {
-        // Alterna o modo de visualização ao clicar
         if (viz_mode == MODE_BARS) {
             viz_mode = MODE_LINE;
-            printf("Modo alterado para: LINHA\n");
+        } else if (viz_mode == MODE_LINE) {
+            viz_mode = MODE_WAVEFORM;
         } else {
             viz_mode = MODE_BARS;
-            printf("Modo alterado para: BARRAS\n");
         }
+        print_menu_status();
         glutPostRedisplay();
     }
 }
 
 // --- Teclas especiais (setas) ---
 void special_keys(int key, int x, int y) {
+    (void)x; (void)y;
     switch (key) {
         case GLUT_KEY_UP:
             sensitivity += 1.0f;
-            if (sensitivity > 50.0f)
-                sensitivity = 50.0f;
-            printf("Sensibilidade: %.1f\n", sensitivity);
+            if (sensitivity > 100.0f)
+                sensitivity = 100.0f;
+            print_menu_status();
             break;
-            
+
         case GLUT_KEY_DOWN:
             sensitivity -= 1.0f;
             if (sensitivity < 1.0f)
                 sensitivity = 1.0f;
-            printf("Sensibilidade: %.1f\n", sensitivity);
+            print_menu_status();
             break;
     }
 }
 
-// --- Teclado ---
+// --- Teclado (Aprimorado para alternar entre 3 modos) ---
 void keyboard(unsigned char key, int x, int y) {
+    (void)x; (void)y;
     int i;
 
     switch (key) {
@@ -393,14 +536,15 @@ void keyboard(unsigned char key, int x, int y) {
             if (stream) {
                 Pa_StopStream(stream);
                 Pa_CloseStream(stream);
+                stream = NULL;
             }
             Pa_Terminate();
             exit(0);
             break;
 
-        case ' ': // Espaço
+        case ' ': // EspaÃ§o (pausa/retoma)
             is_playing = !is_playing;
-            printf("Reproducao: %s\n", is_playing ? "ATIVA" : "PAUSADA");
+            print_menu_status();
             break;
 
         case 'r':
@@ -409,42 +553,40 @@ void keyboard(unsigned char key, int x, int y) {
                 bar_heights[i] = MIN_BAR_HEIGHT;
             color_time = 0.0f;
             is_playing = 1;
-            printf("Reiniciado.\n");
+            print_menu_status();
             break;
 
         case 'm':
         case 'M':
             if (viz_mode == MODE_BARS) {
                 viz_mode = MODE_LINE;
-                printf("Modo alterado para: LINHA\n");
+            } else if (viz_mode == MODE_LINE) {
+                viz_mode = MODE_WAVEFORM;
             } else {
                 viz_mode = MODE_BARS;
-                printf("Modo alterado para: BARRAS\n");
             }
+            print_menu_status();
             glutPostRedisplay();
             break;
     }
 }
 
-// --- Principal ---
+// --- Principal (mantido) ---
 int main(int argc, char **argv) {
     PaError err;
 
-    // Inicializa PortAudio
     err = Pa_Initialize();
     if (err != paNoError) {
         printf("ERRO ao inicializar PortAudio: %s\n", Pa_GetErrorText(err));
         return -1;
     }
 
-    // Inicializa stream de áudio
     init_audio_stream();
 
-    // Inicializa GLUT
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB);
     glutInitWindowSize(WINDOW_WIDTH, WINDOW_HEIGHT);
-    glutCreateWindow("Visualizador de Audio - OpenGL + PortAudio");
+    glutCreateWindow("Visualizador de Audio Aprimorado - OpenGL + PortAudio");
 
     init();
 
@@ -454,23 +596,15 @@ int main(int argc, char **argv) {
     glutMouseFunc(mouse);
     glutTimerFunc(16, timer, 0);
 
-    printf("\n=== VISUALIZADOR DE AUDIO ===\n");
-    printf("Controles:\n");
-    printf("  [CLIQUE]     - Alternar modo (Barras/Linha)\n");
-    printf("  [SETA CIMA]  - Aumentar sensibilidade\n");
-    printf("  [SETA BAIXO] - Diminuir sensibilidade\n");
-    printf("  [ESPACO]     - Pausar/Retomar\n");
-    printf("  [M]          - Alternar modo (Barras/Linha)\n");
-    printf("  [R]          - Reiniciar visualizacao\n");
-    printf("  [ESC]        - Sair\n");
-    printf("\nCores:\n");
-    printf("  Verde   - Frequencias baixas (graves)\n");
-    printf("  Amarelo - Frequencias médias\n");
-    printf("  Laranja - Frequencias altas\n");
-    printf("  Vermelho- Frequencias muito altas (agudos)\n\n");
+    print_menu_status();
 
     glutMainLoop();
 
+    if (stream) {
+        Pa_StopStream(stream);
+        Pa_CloseStream(stream);
+        stream = NULL;
+    }
     Pa_Terminate();
     return 0;
 }
